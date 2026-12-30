@@ -121,7 +121,7 @@ func main() {
 	if firstRun {
 		instanceLock = nil
 	}
-	webviewDataPath := prepareWebviewUserData(firstRun)
+	webviewDataPath, allowWebviewCleanup := prepareWebviewUserData(firstRun)
 	err := wails.Run(&options.App{
 		Title:              "Reims-Go",
 		StartHidden:        launch.Background,
@@ -152,7 +152,9 @@ func main() {
 				fmt.Fprintln(os.Stderr, err)
 			}
 			releaseStartup()
-			go cleanupLegacyWebviewData(firstRun, webviewDataPath)
+			if allowWebviewCleanup {
+				go cleanupLegacyWebviewData(firstRun, webviewDataPath)
+			}
 			hooks.OnStartup(ctx)
 		},
 		OnBeforeClose: hooks.OnBeforeClose,

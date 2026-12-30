@@ -3,11 +3,15 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestResolveWebviewUserDataPath(t *testing.T) {
@@ -50,6 +54,21 @@ func TestResolveWebviewUserDataPath(t *testing.T) {
 			name: "firstRun without location file returns empty",
 			in:   webviewPaths{cacheDir: cacheDir, configDir: configDir, firstRun: true},
 			want: "",
+		},
+		{
+			name: "dev build isolates into webview2-dev under cache dir",
+			in:   webviewPaths{cacheDir: cacheDir, configDir: configDir, devBuild: true},
+			want: filepath.Join(cacheDir, "reims-go", "webview2-dev"),
+		},
+		{
+			name: "dev build falls back to webview2-dev under config dir",
+			in:   webviewPaths{configDir: configDir, devBuild: true},
+			want: filepath.Join(configDir, "reims-go", "webview2-dev"),
+		},
+		{
+			name: "firstRun keeps webview2 next to location file even in dev build",
+			in:   webviewPaths{cacheDir: cacheDir, configDir: configDir, locationFile: locFile, firstRun: true, devBuild: true},
+			want: filepath.Join(filepath.Dir(locFile), "webview2"),
 		},
 	}
 
@@ -102,14 +121,14 @@ func TestPrepareWebviewUserDataFreshInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := prepareWebviewUserDataWithPaths(webviewPaths{
+	got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
 		cacheDir:  cacheDir,
 		configDir: roamingDir,
 		exeName:   "reims-go-v0.3.2-windows-amd64.exe",
 	})
 	want := filepath.Join(cacheDir, "reims-go", "webview2")
-	if got != want {
-		t.Fatalf("prepareWebviewUserDataWithPaths = %q, want %q", got, want)
+	if got != want || !allowCleanup {
+		t.Fatalf("prepareWebviewUserDataWithPaths = (%q, %v), want (%q, true)", got, allowCleanup, want)
 	}
 	if _, err := os.Stat(want); err != nil {
 		t.Fatalf("expected target dir %q to exist: %v", want, err)
@@ -140,13 +159,13 @@ func TestPrepareWebviewUserDataMigratesNewestLegacyProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := prepareWebviewUserDataWithPaths(webviewPaths{
+	got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
 		cacheDir:  cacheDir,
 		configDir: roamingDir,
 		exeName:   "reims-go-v0.3.2-windows-amd64.exe",
 	})
-	if got != target {
-		t.Fatalf("got %q, want %q", got, target)
+	if got != target || !allowCleanup {
+		t.Fatalf("got (%q, %v), want (%q, true)", got, allowCleanup, target)
 	}
 	raw, err := os.ReadFile(filepath.Join(target, webviewProfileDirName, "Default", "Local Storage", "leveldb", "marker.txt"))
 	if err != nil {
@@ -175,11 +194,14 @@ func TestPrepareWebviewUserDataPreservesExistingTargetProfile(t *testing.T) {
 	legacy := filepath.Join(roamingDir, "reims-go-v0.3.1-windows-amd64.exe")
 	makeFakeWebviewProfile(t, legacy, "newer-legacy", now.Add(-1*time.Hour))
 
-	prepareWebviewUserDataWithPaths(webviewPaths{
+	got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
 		cacheDir:  cacheDir,
 		configDir: roamingDir,
 		exeName:   "reims-go-v0.3.2-windows-amd64.exe",
 	})
+	if got != target || !allowCleanup {
+		t.Fatalf("got (%q, %v), want (%q, true)", got, allowCleanup, target)
+	}
 
 	raw, err := os.ReadFile(filepath.Join(target, webviewProfileDirName, "Default", "Local Storage", "leveldb", "marker.txt"))
 	if err != nil {
@@ -206,11 +228,14 @@ func TestPrepareWebviewUserDataMigrationPreservesExtraUserFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	target := prepareWebviewUserDataWithPaths(webviewPaths{
+	target, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
 		cacheDir:  cacheDir,
 		configDir: roamingDir,
 		exeName:   "reims-go.exe",
 	})
+	if !allowCleanup {
+		t.Fatalf("expected allowCleanup = true after successful migration")
+	}
 	raw, err := os.ReadFile(filepath.Join(target, webviewProfileDirName, "Default", "Local Storage", "leveldb", "marker.txt"))
 	if err != nil || string(raw) != "from-fixed-exe" {
 		t.Fatalf("expected EBWebView to migrate, got %q (err=%v)", string(raw), err)
@@ -230,7 +255,7 @@ func TestPrepareWebviewUserDataFirstRunIsolation(t *testing.T) {
 	legacy := filepath.Join(roamingDir, "reims-go-v0.3.1-windows-amd64.exe")
 	makeFakeWebviewProfile(t, legacy, "real-user-profile", now)
 
-	got := prepareWebviewUserDataWithPaths(webviewPaths{
+	got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
 		cacheDir:     cacheDir,
 		configDir:    roamingDir,
 		locationFile: locFile,
@@ -238,8 +263,8 @@ func TestPrepareWebviewUserDataFirstRunIsolation(t *testing.T) {
 		firstRun:     true,
 	})
 	want := filepath.Join(filepath.Dir(locFile), "webview2")
-	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	if got != want || allowCleanup {
+		t.Fatalf("got (%q, %v), want (%q, false)", got, allowCleanup, want)
 	}
 	if _, err := os.Stat(filepath.Join(got, webviewProfileDirName)); !os.IsNotExist(err) {
 		t.Fatalf("firstRun must not migrate real user profile into scratch dir; err=%v", err)
@@ -348,5 +373,214 @@ func TestCopyWebviewProfileAtomically(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != webviewProfileDirName {
 		t.Fatalf("unexpected entries in target dir after copy: %v", entries)
+	}
+}
+
+func TestPrepareWebviewUserDataMigrationFailureFallsBackAndSkipsCleanup(t *testing.T) {
+	origDelays, origRename := webviewRetryDelays, webviewRenameFn
+	t.Cleanup(func() {
+		webviewRetryDelays = origDelays
+		webviewRenameFn = origRename
+	})
+	webviewRetryDelays = []time.Duration{0, 0}
+
+	attempts := 0
+	webviewRenameFn = func(oldpath, newpath string) error {
+		attempts++
+		return windows.ERROR_SHARING_VIOLATION
+	}
+
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "local")
+	roamingDir := filepath.Join(root, "roaming")
+	legacy := filepath.Join(roamingDir, "reims-go-v0.3.1-windows-amd64.exe")
+	makeFakeWebviewProfile(t, legacy, "locked-profile", time.Now())
+
+	got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
+		cacheDir:  cacheDir,
+		configDir: roamingDir,
+		exeName:   "reims-go-v0.3.2-windows-amd64.exe",
+	})
+	if got != legacy || allowCleanup {
+		t.Fatalf("got (%q, %v), want fallback (%q, false)", got, allowCleanup, legacy)
+	}
+	if attempts != len(webviewRetryDelays)+1 {
+		t.Fatalf("rename attempts = %d, want %d", attempts, len(webviewRetryDelays)+1)
+	}
+	targetProfile := filepath.Join(cacheDir, "reims-go", "webview2", webviewProfileDirName)
+	if _, err := os.Lstat(targetProfile); !os.IsNotExist(err) {
+		t.Fatalf("failed migration must not create target EBWebView; lstat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(legacy, webviewProfileDirName)); err != nil {
+		t.Fatalf("legacy profile must remain intact after failed migration: %v", err)
+	}
+}
+
+func TestPrepareWebviewUserDataCrossVolumeFallbackAndRetry(t *testing.T) {
+	t.Run("retries transient lock on staging rename and succeeds", func(t *testing.T) {
+		origDelays, origRename := webviewRetryDelays, webviewRenameFn
+		t.Cleanup(func() {
+			webviewRetryDelays = origDelays
+			webviewRenameFn = origRename
+		})
+		webviewRetryDelays = []time.Duration{0, 0}
+
+		root := t.TempDir()
+		cacheDir := filepath.Join(root, "local")
+		roamingDir := filepath.Join(root, "roaming")
+		legacy := filepath.Join(roamingDir, "reims-go-v0.3.1-windows-amd64.exe")
+		makeFakeWebviewProfile(t, legacy, "cross-vol-ok", time.Now())
+		srcProfile := filepath.Join(legacy, webviewProfileDirName)
+
+		stagingAttempts := 0
+		webviewRenameFn = func(oldpath, newpath string) error {
+			if strings.EqualFold(oldpath, srcProfile) {
+				return windows.ERROR_NOT_SAME_DEVICE
+			}
+			stagingAttempts++
+			if stagingAttempts == 1 {
+				return windows.ERROR_SHARING_VIOLATION
+			}
+			return os.Rename(oldpath, newpath)
+		}
+
+		target := filepath.Join(cacheDir, "reims-go", "webview2")
+		got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
+			cacheDir:  cacheDir,
+			configDir: roamingDir,
+			exeName:   "reims-go-v0.3.2-windows-amd64.exe",
+		})
+		if got != target || !allowCleanup {
+			t.Fatalf("got (%q, %v), want (%q, true)", got, allowCleanup, target)
+		}
+		if stagingAttempts != 2 {
+			t.Fatalf("staging commit attempts = %d, want 2", stagingAttempts)
+		}
+		raw, err := os.ReadFile(filepath.Join(target, webviewProfileDirName, "Default", "Local Storage", "leveldb", "marker.txt"))
+		if err != nil || string(raw) != "cross-vol-ok" {
+			t.Fatalf("migrated marker = %q, err = %v", string(raw), err)
+		}
+	})
+
+	t.Run("cross-volume copy failure falls back to legacy dir and skips cleanup", func(t *testing.T) {
+		origDelays, origRename := webviewRetryDelays, webviewRenameFn
+		t.Cleanup(func() {
+			webviewRetryDelays = origDelays
+			webviewRenameFn = origRename
+		})
+		webviewRetryDelays = []time.Duration{0}
+
+		root := t.TempDir()
+		cacheDir := filepath.Join(root, "local")
+		roamingDir := filepath.Join(root, "roaming")
+		legacy := filepath.Join(roamingDir, "reims-go-v0.3.1-windows-amd64.exe")
+		makeFakeWebviewProfile(t, legacy, "cross-vol-fail", time.Now())
+		srcProfile := filepath.Join(legacy, webviewProfileDirName)
+
+		webviewRenameFn = func(oldpath, newpath string) error {
+			if strings.EqualFold(oldpath, srcProfile) {
+				return windows.ERROR_NOT_SAME_DEVICE
+			}
+			return windows.ERROR_ACCESS_DENIED
+		}
+
+		got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
+			cacheDir:  cacheDir,
+			configDir: roamingDir,
+			exeName:   "reims-go-v0.3.2-windows-amd64.exe",
+		})
+		if got != legacy || allowCleanup {
+			t.Fatalf("got (%q, %v), want fallback (%q, false)", got, allowCleanup, legacy)
+		}
+		target := filepath.Join(cacheDir, "reims-go", "webview2")
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("failed cross-volume copy left entries in target dir: %v", entries)
+		}
+		if _, err := os.Lstat(srcProfile); err != nil {
+			t.Fatalf("legacy profile must remain intact after failed copy: %v", err)
+		}
+	})
+}
+
+func TestPrepareWebviewUserDataExistingInstanceSkipsMigration(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "local")
+	roamingDir := filepath.Join(root, "roaming")
+	legacy := filepath.Join(roamingDir, "reims-go-v0.3.1-windows-amd64.exe")
+	makeFakeWebviewProfile(t, legacy, "live-old-instance", time.Now())
+
+	want := filepath.Join(cacheDir, "reims-go", "webview2")
+	got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
+		cacheDir:        cacheDir,
+		configDir:       roamingDir,
+		exeName:         "reims-go-v0.3.2-windows-amd64.exe",
+		existingProcess: true,
+	})
+	if got != want || allowCleanup {
+		t.Fatalf("got (%q, %v), want (%q, false)", got, allowCleanup, want)
+	}
+	if _, err := os.Lstat(want); !os.IsNotExist(err) {
+		t.Fatalf("existing instance handoff must not create target dir; lstat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(legacy, webviewProfileDirName)); err != nil {
+		t.Fatalf("existing instance handoff must not touch live legacy profile: %v", err)
+	}
+}
+
+func TestHasWailsSingleInstanceMutex(t *testing.T) {
+	id := fmt.Sprintf("reims-go-test-%d-%d", os.Getpid(), time.Now().UnixNano())
+	if hasWailsSingleInstanceMutex(id) {
+		t.Fatalf("expected mutex for %q to be absent initially", id)
+	}
+	namePtr, err := windows.UTF16PtrFromString("wails-app-" + id + "sim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateMutex(nil, false, namePtr)
+	if err != nil {
+		t.Fatalf("CreateMutex failed: %v", err)
+	}
+	if !hasWailsSingleInstanceMutex(id) {
+		_ = windows.CloseHandle(h)
+		t.Fatalf("expected mutex for %q to be detected while held", id)
+	}
+	_ = windows.CloseHandle(h)
+	if hasWailsSingleInstanceMutex(id) {
+		t.Fatalf("expected mutex for %q to vanish after close", id)
+	}
+}
+
+func TestPrepareWebviewUserDataDevBuildIsolation(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "local")
+	roamingDir := filepath.Join(root, "roaming")
+	legacy := filepath.Join(roamingDir, "reims-go-v0.3.1-windows-amd64.exe")
+	makeFakeWebviewProfile(t, legacy, "prod-profile", time.Now())
+
+	got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
+		cacheDir:  cacheDir,
+		configDir: roamingDir,
+		exeName:   "reims-go-dev.exe",
+		devBuild:  true,
+	})
+	want := filepath.Join(cacheDir, "reims-go", "webview2-dev")
+	if got != want || allowCleanup {
+		t.Fatalf("got (%q, %v), want (%q, false)", got, allowCleanup, want)
+	}
+	if _, err := os.Stat(want); err != nil {
+		t.Fatalf("expected dev target dir %q to exist: %v", want, err)
+	}
+	if _, err := os.Lstat(filepath.Join(want, webviewProfileDirName)); !os.IsNotExist(err) {
+		t.Fatalf("dev build must not migrate production legacy profile; lstat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(cacheDir, "reims-go", "webview2")); !os.IsNotExist(err) {
+		t.Fatalf("dev build must not create production webview2 dir; lstat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(legacy, webviewProfileDirName)); err != nil {
+		t.Fatalf("dev build must not touch production legacy profile: %v", err)
 	}
 }

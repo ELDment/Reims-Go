@@ -8,10 +8,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/Nwflower/reims-go/internal/cli"
+	"github.com/Nwflower/reims-go/internal/selfupdate"
 	"golang.org/x/sys/windows"
 )
 
@@ -20,12 +23,54 @@ const (
 	webviewMigratePrefix  = ".migrate-ebwebview-"
 )
 
+var (
+	webviewRetryDelays = []time.Duration{
+		100 * time.Millisecond,
+		150 * time.Millisecond,
+		250 * time.Millisecond,
+		400 * time.Millisecond,
+		600 * time.Millisecond,
+		1000 * time.Millisecond,
+	}
+	webviewRenameFn = os.Rename
+)
+
 type webviewPaths struct {
-	cacheDir     string
-	configDir    string
-	locationFile string
-	exeName      string
-	firstRun     bool
+	cacheDir        string
+	configDir       string
+	locationFile    string
+	exeName         string
+	firstRun        bool
+	devBuild        bool
+	existingProcess bool
+	migrateLockName string
+}
+
+func isDevWebviewBuild() bool {
+	return errors.Is(selfupdate.Supported(), selfupdate.ErrDevBuild)
+}
+
+func hasExistingDesktopInstance(instanceID string) bool {
+	if cli.DesktopWindowPID() != 0 {
+		return true
+	}
+	return hasWailsSingleInstanceMutex(instanceID)
+}
+
+func hasWailsSingleInstanceMutex(instanceID string) bool {
+	if instanceID == "" {
+		return false
+	}
+	lockName, err := windows.UTF16PtrFromString("wails-app-" + instanceID + "sim")
+	if err != nil {
+		return false
+	}
+	h, err := windows.OpenMutex(windows.SYNCHRONIZE, false, lockName)
+	if err == nil {
+		_ = windows.CloseHandle(h)
+		return true
+	}
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
 func currentWebviewPaths(firstRun bool) webviewPaths {
@@ -35,31 +80,46 @@ func currentWebviewPaths(firstRun bool) webviewPaths {
 	if exe, err := os.Executable(); err == nil {
 		exeName = filepath.Base(exe)
 	}
+	dev := isDevWebviewBuild()
+	migrateLockName := ""
+	if !firstRun && !dev && cli.InstanceID != "" {
+		migrateLockName = cli.InstanceID + "-webview-migrate"
+	}
 	return webviewPaths{
-		cacheDir:     cacheDir,
-		configDir:    configDir,
-		locationFile: strings.TrimSpace(os.Getenv("REIMS_GO_LOCATION_FILE")),
-		exeName:      exeName,
-		firstRun:     firstRun,
+		cacheDir:        cacheDir,
+		configDir:       configDir,
+		locationFile:    strings.TrimSpace(os.Getenv("REIMS_GO_LOCATION_FILE")),
+		exeName:         exeName,
+		firstRun:        firstRun,
+		devBuild:        dev,
+		existingProcess: !firstRun && hasExistingDesktopInstance(cli.InstanceID),
+		migrateLockName: migrateLockName,
 	}
 }
 
-func prepareWebviewUserData(firstRun bool) string {
+func prepareWebviewUserData(firstRun bool) (string, bool) {
 	return prepareWebviewUserDataWithPaths(currentWebviewPaths(firstRun))
 }
 
-func prepareWebviewUserDataWithPaths(p webviewPaths) string {
+func prepareWebviewUserDataWithPaths(p webviewPaths) (string, bool) {
 	target := resolveWebviewUserDataPath(p)
 	if target == "" {
-		return ""
+		return "", false
+	}
+	if p.existingProcess {
+		return target, false
 	}
 	if err := os.MkdirAll(target, 0o755); err != nil {
-		return ""
+		return "", false
 	}
-	if !p.firstRun && p.configDir != "" {
-		migrateLegacyWebviewProfile(p.configDir, target, p.exeName)
+	if p.firstRun || p.devBuild || p.configDir == "" {
+		return target, false
 	}
-	return target
+	activePath, allowCleanup := target, false
+	withWebviewMigrationLock(p.migrateLockName, func() {
+		activePath, allowCleanup = migrateLegacyWebviewProfile(p.configDir, target, p.exeName)
+	})
+	return activePath, allowCleanup
 }
 
 func resolveWebviewUserDataPath(p webviewPaths) string {
@@ -73,17 +133,21 @@ func resolveWebviewUserDataPath(p webviewPaths) string {
 		}
 		return filepath.Join(filepath.Dir(absLoc), "webview2")
 	}
+	leaf := "webview2"
+	if p.devBuild {
+		leaf = "webview2-dev"
+	}
 	if cacheDir := strings.TrimSpace(p.cacheDir); cacheDir != "" && filepath.IsAbs(cacheDir) {
-		return filepath.Join(cacheDir, "reims-go", "webview2")
+		return filepath.Join(cacheDir, "reims-go", leaf)
 	}
 	if configDir := strings.TrimSpace(p.configDir); configDir != "" && filepath.IsAbs(configDir) {
-		return filepath.Join(configDir, "reims-go", "webview2")
+		return filepath.Join(configDir, "reims-go", leaf)
 	}
 	return ""
 }
 
 func cleanupLegacyWebviewData(firstRun bool, activeDataPath string) {
-	if firstRun || strings.TrimSpace(activeDataPath) == "" {
+	if firstRun || isDevWebviewBuild() || strings.TrimSpace(activeDataPath) == "" {
 		return
 	}
 	p := currentWebviewPaths(false)
@@ -111,24 +175,56 @@ func cleanupLegacyWebviewDataDirs(roamingDir, activeDataPath, exeName string) {
 	}
 }
 
-func migrateLegacyWebviewProfile(roamingDir, targetDir, exeName string) {
-	dstProfile := filepath.Join(targetDir, webviewProfileDirName)
-	if _, err := os.Lstat(dstProfile); err == nil || !errors.Is(err, os.ErrNotExist) {
+func withWebviewMigrationLock(mutexName string, fn func()) {
+	if mutexName == "" {
+		fn()
 		return
+	}
+	namePtr, err := windows.UTF16PtrFromString(mutexName)
+	if err != nil {
+		return
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	h, err := windows.CreateMutex(nil, false, namePtr)
+	if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return
+	}
+	defer windows.CloseHandle(h)
+	event, err := windows.WaitForSingleObject(h, 15_000)
+	if err != nil || (event != windows.WAIT_OBJECT_0 && event != windows.WAIT_ABANDONED) {
+		return
+	}
+	defer func() { _ = windows.ReleaseMutex(h) }()
+	fn()
+}
+
+func migrateLegacyWebviewProfile(roamingDir, targetDir, exeName string) (string, bool) {
+	dstProfile := filepath.Join(targetDir, webviewProfileDirName)
+	if _, err := os.Lstat(dstProfile); err == nil {
+		return targetDir, true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return targetDir, false
 	}
 	cleanupStaleMigrationDirs(targetDir)
 
 	candDir, srcProfile := findNewestLegacyWebviewProfile(roamingDir, targetDir, exeName)
 	if srcProfile == "" {
-		return
+		return targetDir, true
 	}
 	if err := renameWithSharingRetry(srcProfile, dstProfile); err == nil {
 		// Remove the legacy wrapper directory only if moving EBWebView left it empty.
 		_ = os.Remove(candDir)
-		return
+		return targetDir, true
 	} else if errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) {
-		_ = copyWebviewProfileAtomically(srcProfile, dstProfile, targetDir)
+		if copyErr := copyWebviewProfileAtomically(srcProfile, dstProfile, targetDir); copyErr == nil {
+			return targetDir, true
+		}
 	}
+	if _, statErr := os.Lstat(dstProfile); statErr == nil {
+		return targetDir, false
+	}
+	return candDir, false
 }
 
 func cleanupStaleMigrationDirs(targetDir string) {
@@ -258,16 +354,35 @@ func samePath(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(fiA, fiB)
 }
 
-func renameWithSharingRetry(src, dst string) error {
-	var err error
-	for attempt := 0; attempt < 5; attempt++ {
-		err = os.Rename(src, dst)
+func retryOnSharingLock(op func() error) error {
+	err := op()
+	for _, delay := range webviewRetryDelays {
 		if err == nil || !isTransientLockError(err) {
 			return err
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(delay)
+		err = op()
 	}
 	return err
+}
+
+func renameWithSharingRetry(src, dst string) error {
+	return retryOnSharingLock(func() error {
+		return webviewRenameFn(src, dst)
+	})
+}
+
+func openWithSharingRetry(path string) (*os.File, error) {
+	var file *os.File
+	err := retryOnSharingLock(func() error {
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return openErr
+		}
+		file = f
+		return nil
+	})
+	return file, err
 }
 
 func isTransientLockError(err error) bool {
@@ -290,7 +405,7 @@ func copyWebviewProfileAtomically(src, dst, targetDir string) error {
 	if err := copyDirTree(src, staging); err != nil {
 		return err
 	}
-	if err := os.Rename(staging, dst); err != nil {
+	if err := renameWithSharingRetry(staging, dst); err != nil {
 		return err
 	}
 	succeeded = true
@@ -328,7 +443,7 @@ func copyDirTree(srcRoot, dstRoot string) error {
 }
 
 func copyFile(src, dst string, perm fs.FileMode) error {
-	in, err := os.Open(src)
+	in, err := openWithSharingRetry(src)
 	if err != nil {
 		return err
 	}
