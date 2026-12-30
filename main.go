@@ -121,6 +121,7 @@ func main() {
 	if firstRun {
 		instanceLock = nil
 	}
+	webviewDataPath := prepareWebviewUserData(firstRun)
 	err := wails.Run(&options.App{
 		Title:              "Reims-Go",
 		StartHidden:        launch.Background,
@@ -145,12 +146,13 @@ func main() {
 			Handler: desktopApp.PluginAssetHandler(),
 		},
 		BackgroundColour: &options.RGBA{R: 28, G: 28, B: 30, A: 255},
-		Windows:          wailsWindowsOptions(hooks),
+		Windows:          wailsWindowsOptions(hooks, webviewDataPath),
 		OnStartup: func(ctx context.Context) {
 			if err := host.GuardDialogFocus(); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 			}
 			releaseStartup()
+			go cleanupLegacyWebviewData(firstRun, webviewDataPath)
 			hooks.OnStartup(ctx)
 		},
 		OnBeforeClose: hooks.OnBeforeClose,

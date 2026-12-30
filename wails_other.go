@@ -7,4 +7,8 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 )
 
-func wailsWindowsOptions(app.Lifecycle) *windows.Options { return nil }
+func wailsWindowsOptions(app.Lifecycle, string) *windows.Options { return nil }
+
+func prepareWebviewUserData(bool) string { return "" }
+
+func cleanupLegacyWebviewData(bool, string) {}

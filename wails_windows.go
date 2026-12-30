@@ -7,9 +7,10 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 )
 
-func wailsWindowsOptions(hooks app.Lifecycle) *windows.Options {
+func wailsWindowsOptions(hooks app.Lifecycle, webviewDataPath string) *windows.Options {
 	return &windows.Options{
 		Theme:                windows.Dark,
+		WebviewUserDataPath:  webviewDataPath,
 		WebviewIsTransparent: false,
 		WindowIsTranslucent:  false,
 		// Disable WebView2's GPU process: Reims-Go's desktop UI is a lightweight
