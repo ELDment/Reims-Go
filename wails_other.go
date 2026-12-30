@@ -9,6 +9,6 @@ import (
 
 func wailsWindowsOptions(app.Lifecycle, string) *windows.Options { return nil }
 
-func prepareWebviewUserData(bool) (string, bool) { return "", false }
+func prepareWebviewUserData(bool, bool) (string, bool) { return "", false }
 
 func cleanupLegacyWebviewData(bool, string) {}

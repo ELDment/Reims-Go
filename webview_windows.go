@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -19,8 +20,9 @@ import (
 )
 
 const (
-	webviewProfileDirName = "EBWebView"
-	webviewMigratePrefix  = ".migrate-ebwebview-"
+	webviewProfileDirName  = "EBWebView"
+	webviewMigratePrefix   = ".migrate-ebwebview-"
+	webviewFallbackDirName = "webview2-fallback"
 )
 
 var (
@@ -32,8 +34,25 @@ var (
 		600 * time.Millisecond,
 		1000 * time.Millisecond,
 	}
-	webviewRenameFn = os.Rename
+	webviewMigrateLockTimeout    = 15 * time.Second
+	webviewTakeoverMigrateBudget = 4 * time.Second
+	webviewRenameFn              = os.Rename
+	webviewNowFn                 = time.Now
 )
+
+var skippableWebviewCacheDirs = map[string]bool{
+	"crashpad":                            true,
+	"grshadercache":                       true,
+	"graphitedawncache":                   true,
+	"shadercache":                         true,
+	"default/cache":                       true,
+	"default/code cache":                  true,
+	"default/gpucache":                    true,
+	"default/dawngraphitecache":           true,
+	"default/dawnwebgpucache":             true,
+	"default/service worker/cachestorage": true,
+	"default/service worker/scriptcache":  true,
+}
 
 type webviewPaths struct {
 	cacheDir        string
@@ -44,6 +63,7 @@ type webviewPaths struct {
 	devBuild        bool
 	existingProcess bool
 	migrateLockName string
+	migrateBudget   time.Duration
 }
 
 func isDevWebviewBuild() bool {
@@ -73,7 +93,7 @@ func hasWailsSingleInstanceMutex(instanceID string) bool {
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
-func currentWebviewPaths(firstRun bool) webviewPaths {
+func currentWebviewPaths(firstRun, takeoverRelaunch bool) webviewPaths {
 	cacheDir, _ := os.UserCacheDir()
 	configDir, _ := os.UserConfigDir()
 	exeName := ""
@@ -85,6 +105,10 @@ func currentWebviewPaths(firstRun bool) webviewPaths {
 	if !firstRun && !dev && cli.InstanceID != "" {
 		migrateLockName = cli.InstanceID + "-webview-migrate"
 	}
+	var migrateBudget time.Duration
+	if takeoverRelaunch {
+		migrateBudget = webviewTakeoverMigrateBudget
+	}
 	return webviewPaths{
 		cacheDir:        cacheDir,
 		configDir:       configDir,
@@ -94,11 +118,12 @@ func currentWebviewPaths(firstRun bool) webviewPaths {
 		devBuild:        dev,
 		existingProcess: !firstRun && hasExistingDesktopInstance(cli.InstanceID),
 		migrateLockName: migrateLockName,
+		migrateBudget:   migrateBudget,
 	}
 }
 
-func prepareWebviewUserData(firstRun bool) (string, bool) {
-	return prepareWebviewUserDataWithPaths(currentWebviewPaths(firstRun))
+func prepareWebviewUserData(firstRun, takeoverRelaunch bool) (string, bool) {
+	return prepareWebviewUserDataWithPaths(currentWebviewPaths(firstRun, takeoverRelaunch))
 }
 
 func prepareWebviewUserDataWithPaths(p webviewPaths) (string, bool) {
@@ -107,19 +132,44 @@ func prepareWebviewUserDataWithPaths(p webviewPaths) (string, bool) {
 		return "", false
 	}
 	if p.existingProcess {
-		return target, false
-	}
-	if err := os.MkdirAll(target, 0o755); err != nil {
-		return "", false
+		if p.firstRun || p.devBuild {
+			return target, false
+		}
+		return fallbackUnmigratedWebviewPath(target), false
 	}
 	if p.firstRun || p.devBuild || p.configDir == "" {
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			return "", false
+		}
 		return target, false
 	}
-	activePath, allowCleanup := target, false
-	withWebviewMigrationLock(p.migrateLockName, func() {
-		activePath, allowCleanup = migrateLegacyWebviewProfile(p.configDir, target, p.exeName)
+	var deadline time.Time
+	if p.migrateBudget > 0 {
+		deadline = webviewNowFn().Add(p.migrateBudget)
+	}
+	activePath, allowCleanup := "", false
+	locked := withWebviewMigrationLock(p.migrateLockName, deadline, func() {
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			return
+		}
+		activePath, allowCleanup = migrateLegacyWebviewProfile(p.configDir, target, p.exeName, deadline)
 	})
+	if !locked {
+		return fallbackUnmigratedWebviewPath(target), false
+	}
 	return activePath, allowCleanup
+}
+
+// fallbackUnmigratedWebviewPath avoids creating a blank target\EBWebView (which
+// would cause the next startup to delete unmigrated Roaming profiles) and also
+// avoids returning "" (which would create a newer Roaming\<exe>\EBWebView that
+// shadows older legacy profiles). Normal single-instance handoffs exit before
+// WebView2 creates this fallback directory.
+func fallbackUnmigratedWebviewPath(target string) string {
+	if _, err := os.Lstat(filepath.Join(target, webviewProfileDirName)); err == nil {
+		return target
+	}
+	return filepath.Join(filepath.Dir(target), webviewFallbackDirName)
 }
 
 func resolveWebviewUserDataPath(p webviewPaths) string {
@@ -150,7 +200,7 @@ func cleanupLegacyWebviewData(firstRun bool, activeDataPath string) {
 	if firstRun || isDevWebviewBuild() || strings.TrimSpace(activeDataPath) == "" {
 		return
 	}
-	p := currentWebviewPaths(false)
+	p := currentWebviewPaths(false, false)
 	if p.configDir == "" {
 		return
 	}
@@ -175,31 +225,49 @@ func cleanupLegacyWebviewDataDirs(roamingDir, activeDataPath, exeName string) {
 	}
 }
 
-func withWebviewMigrationLock(mutexName string, fn func()) {
+func withWebviewMigrationLock(mutexName string, deadline time.Time, fn func()) bool {
 	if mutexName == "" {
 		fn()
-		return
+		return true
 	}
 	namePtr, err := windows.UTF16PtrFromString(mutexName)
 	if err != nil {
-		return
+		return false
+	}
+	timeout := webviewMigrateLockTimeout
+	if timeout < 0 {
+		timeout = 0
+	}
+	if !deadline.IsZero() {
+		rem := deadline.Sub(webviewNowFn())
+		if rem <= 0 {
+			return false
+		}
+		if rem < timeout {
+			timeout = rem
+		}
+	}
+	waitMS := uint32(timeout / time.Millisecond)
+	if timeout > 0 && waitMS == 0 {
+		waitMS = 1
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	h, err := windows.CreateMutex(nil, false, namePtr)
 	if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-		return
+		return false
 	}
 	defer windows.CloseHandle(h)
-	event, err := windows.WaitForSingleObject(h, 15_000)
+	event, err := windows.WaitForSingleObject(h, waitMS)
 	if err != nil || (event != windows.WAIT_OBJECT_0 && event != windows.WAIT_ABANDONED) {
-		return
+		return false
 	}
 	defer func() { _ = windows.ReleaseMutex(h) }()
 	fn()
+	return true
 }
 
-func migrateLegacyWebviewProfile(roamingDir, targetDir, exeName string) (string, bool) {
+func migrateLegacyWebviewProfile(roamingDir, targetDir, exeName string, deadline time.Time) (string, bool) {
 	dstProfile := filepath.Join(targetDir, webviewProfileDirName)
 	if _, err := os.Lstat(dstProfile); err == nil {
 		return targetDir, true
@@ -212,12 +280,12 @@ func migrateLegacyWebviewProfile(roamingDir, targetDir, exeName string) (string,
 	if srcProfile == "" {
 		return targetDir, true
 	}
-	if err := renameWithSharingRetry(srcProfile, dstProfile); err == nil {
+	if err := renameWithSharingRetry(srcProfile, dstProfile, deadline); err == nil {
 		// Remove the legacy wrapper directory only if moving EBWebView left it empty.
 		_ = os.Remove(candDir)
 		return targetDir, true
 	} else if errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) {
-		if copyErr := copyWebviewProfileAtomically(srcProfile, dstProfile, targetDir); copyErr == nil {
+		if copyErr := copyWebviewProfileAtomically(srcProfile, dstProfile, targetDir, deadline); copyErr == nil {
 			return targetDir, true
 		}
 	}
@@ -354,10 +422,17 @@ func samePath(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(fiA, fiB)
 }
 
-func retryOnSharingLock(op func() error) error {
+func deadlineReached(deadline time.Time) bool {
+	return !deadline.IsZero() && !webviewNowFn().Before(deadline)
+}
+
+func retryOnSharingLock(deadline time.Time, op func() error) error {
 	err := op()
 	for _, delay := range webviewRetryDelays {
 		if err == nil || !isTransientLockError(err) {
+			return err
+		}
+		if !deadline.IsZero() && deadline.Sub(webviewNowFn()) <= delay {
 			return err
 		}
 		time.Sleep(delay)
@@ -366,15 +441,15 @@ func retryOnSharingLock(op func() error) error {
 	return err
 }
 
-func renameWithSharingRetry(src, dst string) error {
-	return retryOnSharingLock(func() error {
+func renameWithSharingRetry(src, dst string, deadline time.Time) error {
+	return retryOnSharingLock(deadline, func() error {
 		return webviewRenameFn(src, dst)
 	})
 }
 
-func openWithSharingRetry(path string) (*os.File, error) {
+func openWithSharingRetry(path string, deadline time.Time) (*os.File, error) {
 	var file *os.File
-	err := retryOnSharingLock(func() error {
+	err := retryOnSharingLock(deadline, func() error {
 		f, openErr := os.Open(path)
 		if openErr != nil {
 			return openErr
@@ -391,7 +466,14 @@ func isTransientLockError(err error) bool {
 		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
-func copyWebviewProfileAtomically(src, dst, targetDir string) error {
+func isSkippableWebviewCacheDir(rel string) bool {
+	return skippableWebviewCacheDirs[strings.ToLower(filepath.ToSlash(rel))]
+}
+
+func copyWebviewProfileAtomically(src, dst, targetDir string, deadline time.Time) error {
+	if deadlineReached(deadline) {
+		return context.DeadlineExceeded
+	}
 	staging, err := os.MkdirTemp(targetDir, webviewMigratePrefix+"*")
 	if err != nil {
 		return err
@@ -402,31 +484,37 @@ func copyWebviewProfileAtomically(src, dst, targetDir string) error {
 			_ = os.RemoveAll(staging)
 		}
 	}()
-	if err := copyDirTree(src, staging); err != nil {
+	if err := copyDirTree(src, staging, deadline); err != nil {
 		return err
 	}
-	if err := renameWithSharingRetry(staging, dst); err != nil {
+	if err := renameWithSharingRetry(staging, dst, deadline); err != nil {
 		return err
 	}
 	succeeded = true
 	return nil
 }
 
-func copyDirTree(srcRoot, dstRoot string) error {
+func copyDirTree(srcRoot, dstRoot string, deadline time.Time) error {
 	return filepath.WalkDir(srcRoot, func(srcPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
+		if deadlineReached(deadline) {
+			return context.DeadlineExceeded
+		}
 		rel, err := filepath.Rel(srcRoot, srcPath)
 		if err != nil || rel == "." {
 			return err
+		}
+		if d.IsDir() && isSkippableWebviewCacheDir(rel) {
+			return filepath.SkipDir
 		}
 		fi, err := os.Lstat(srcPath)
 		if err != nil {
 			return err
 		}
 		if fi.Mode()&os.ModeSymlink != 0 || isReparsePoint(fi) {
-			if fi.IsDir() {
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
@@ -438,12 +526,15 @@ func copyDirTree(srcRoot, dstRoot string) error {
 		if !fi.Mode().IsRegular() {
 			return nil
 		}
-		return copyFile(srcPath, dstPath, fi.Mode().Perm())
+		return copyFile(srcPath, dstPath, fi.Mode().Perm(), deadline)
 	})
 }
 
-func copyFile(src, dst string, perm fs.FileMode) error {
-	in, err := openWithSharingRetry(src)
+func copyFile(src, dst string, perm fs.FileMode, deadline time.Time) error {
+	if deadlineReached(deadline) {
+		return context.DeadlineExceeded
+	}
+	in, err := openWithSharingRetry(src, deadline)
 	if err != nil {
 		return err
 	}
@@ -452,9 +543,26 @@ func copyFile(src, dst string, perm fs.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
+	buf := make([]byte, 32*1024)
+	for {
+		if deadlineReached(deadline) {
+			_ = out.Close()
+			return context.DeadlineExceeded
+		}
+		n, readErr := in.Read(buf)
+		if n > 0 {
+			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
+				_ = out.Close()
+				return writeErr
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			_ = out.Close()
+			return readErr
+		}
 	}
 	return out.Close()
 }
