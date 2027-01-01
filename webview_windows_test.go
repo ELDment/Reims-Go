@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && !bindings
 
 package main
 
@@ -619,55 +619,6 @@ func TestPrepareWebviewUserDataCrossVolumeFallbackAndRetry(t *testing.T) {
 	})
 }
 
-func TestPrepareWebviewUserDataExistingInstanceSkipsMigration(t *testing.T) {
-	t.Run("unmigrated target uses isolated fallback without creating dirs", func(t *testing.T) {
-		root := t.TempDir()
-		cacheDir := filepath.Join(root, "local")
-		roamingDir := filepath.Join(root, "roaming")
-		legacy := filepath.Join(roamingDir, "reims-go-v0.3.1-windows-amd64.exe")
-		makeFakeWebviewProfile(t, legacy, "live-old-instance", time.Now())
-
-		target := filepath.Join(cacheDir, "reims-go", "webview2")
-		want := filepath.Join(cacheDir, "reims-go", webviewFallbackDirName)
-		got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
-			cacheDir:        cacheDir,
-			configDir:       roamingDir,
-			exeName:         "reims-go-v0.3.2-windows-amd64.exe",
-			existingProcess: true,
-		})
-		if got != want || allowCleanup {
-			t.Fatalf("got (%q, %v), want (%q, false)", got, allowCleanup, want)
-		}
-		if _, err := os.Lstat(target); !os.IsNotExist(err) {
-			t.Fatalf("existing instance handoff must not create target dir; lstat err=%v", err)
-		}
-		if _, err := os.Lstat(want); !os.IsNotExist(err) {
-			t.Fatalf("existing instance handoff must not pre-create fallback dir; lstat err=%v", err)
-		}
-		if _, err := os.Lstat(filepath.Join(legacy, webviewProfileDirName)); err != nil {
-			t.Fatalf("existing instance handoff must not touch live legacy profile: %v", err)
-		}
-	})
-
-	t.Run("already migrated target stays active", func(t *testing.T) {
-		root := t.TempDir()
-		cacheDir := filepath.Join(root, "local")
-		roamingDir := filepath.Join(root, "roaming")
-		target := filepath.Join(cacheDir, "reims-go", "webview2")
-		makeFakeWebviewProfile(t, target, "already-migrated", time.Now())
-
-		got, allowCleanup := prepareWebviewUserDataWithPaths(webviewPaths{
-			cacheDir:        cacheDir,
-			configDir:       roamingDir,
-			exeName:         "reims-go-v0.3.2-windows-amd64.exe",
-			existingProcess: true,
-		})
-		if got != target || allowCleanup {
-			t.Fatalf("got (%q, %v), want (%q, false)", got, allowCleanup, target)
-		}
-	})
-}
-
 func holdNamedMutex(t *testing.T, name string) {
 	t.Helper()
 	acquired := make(chan error, 1)
@@ -758,29 +709,6 @@ func TestPrepareWebviewUserDataMigrationLockTimeoutFallsBack(t *testing.T) {
 			t.Fatalf("got (%q, %v), want (%q, false)", got, allowCleanup, target)
 		}
 	})
-}
-
-func TestHasWailsSingleInstanceMutex(t *testing.T) {
-	id := fmt.Sprintf("reims-go-test-%d-%d", os.Getpid(), time.Now().UnixNano())
-	if hasWailsSingleInstanceMutex(id) {
-		t.Fatalf("expected mutex for %q to be absent initially", id)
-	}
-	namePtr, err := windows.UTF16PtrFromString("wails-app-" + id + "sim")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := windows.CreateMutex(nil, false, namePtr)
-	if err != nil {
-		t.Fatalf("CreateMutex failed: %v", err)
-	}
-	if !hasWailsSingleInstanceMutex(id) {
-		_ = windows.CloseHandle(h)
-		t.Fatalf("expected mutex for %q to be detected while held", id)
-	}
-	_ = windows.CloseHandle(h)
-	if hasWailsSingleInstanceMutex(id) {
-		t.Fatalf("expected mutex for %q to vanish after close", id)
-	}
 }
 
 func TestPrepareWebviewUserDataDevBuildIsolation(t *testing.T) {

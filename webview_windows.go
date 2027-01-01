@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && !bindings
 
 package main
 
@@ -61,36 +61,12 @@ type webviewPaths struct {
 	exeName         string
 	firstRun        bool
 	devBuild        bool
-	existingProcess bool
 	migrateLockName string
 	migrateBudget   time.Duration
 }
 
 func isDevWebviewBuild() bool {
 	return errors.Is(selfupdate.Supported(), selfupdate.ErrDevBuild)
-}
-
-func hasExistingDesktopInstance(instanceID string) bool {
-	if cli.DesktopWindowPID() != 0 {
-		return true
-	}
-	return hasWailsSingleInstanceMutex(instanceID)
-}
-
-func hasWailsSingleInstanceMutex(instanceID string) bool {
-	if instanceID == "" {
-		return false
-	}
-	lockName, err := windows.UTF16PtrFromString("wails-app-" + instanceID + "sim")
-	if err != nil {
-		return false
-	}
-	h, err := windows.OpenMutex(windows.SYNCHRONIZE, false, lockName)
-	if err == nil {
-		_ = windows.CloseHandle(h)
-		return true
-	}
-	return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
 func currentWebviewPaths(firstRun, takeoverRelaunch bool) webviewPaths {
@@ -116,7 +92,6 @@ func currentWebviewPaths(firstRun, takeoverRelaunch bool) webviewPaths {
 		exeName:         exeName,
 		firstRun:        firstRun,
 		devBuild:        dev,
-		existingProcess: !firstRun && hasExistingDesktopInstance(cli.InstanceID),
 		migrateLockName: migrateLockName,
 		migrateBudget:   migrateBudget,
 	}
@@ -130,12 +105,6 @@ func prepareWebviewUserDataWithPaths(p webviewPaths) (string, bool) {
 	target := resolveWebviewUserDataPath(p)
 	if target == "" {
 		return "", false
-	}
-	if p.existingProcess {
-		if p.firstRun || p.devBuild {
-			return target, false
-		}
-		return fallbackUnmigratedWebviewPath(target), false
 	}
 	if p.firstRun || p.devBuild || p.configDir == "" {
 		if err := os.MkdirAll(target, 0o755); err != nil {
@@ -163,8 +132,7 @@ func prepareWebviewUserDataWithPaths(p webviewPaths) (string, bool) {
 // fallbackUnmigratedWebviewPath avoids creating a blank target\EBWebView (which
 // would cause the next startup to delete unmigrated Roaming profiles) and also
 // avoids returning "" (which would create a newer Roaming\<exe>\EBWebView that
-// shadows older legacy profiles). Normal single-instance handoffs exit before
-// WebView2 creates this fallback directory.
+// shadows older legacy profiles) when migration cannot acquire its mutex in time.
 func fallbackUnmigratedWebviewPath(target string) string {
 	if _, err := os.Lstat(filepath.Join(target, webviewProfileDirName)); err == nil {
 		return target
