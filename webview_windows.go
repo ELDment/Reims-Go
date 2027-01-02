@@ -97,44 +97,45 @@ func currentWebviewPaths(firstRun, takeoverRelaunch bool) webviewPaths {
 	}
 }
 
-func prepareWebviewUserData(firstRun, takeoverRelaunch bool) (string, bool) {
+func prepareWebviewUserData(firstRun, takeoverRelaunch bool) string {
 	return prepareWebviewUserDataWithPaths(currentWebviewPaths(firstRun, takeoverRelaunch))
 }
 
-func prepareWebviewUserDataWithPaths(p webviewPaths) (string, bool) {
+func prepareWebviewUserDataWithPaths(p webviewPaths) string {
 	target := resolveWebviewUserDataPath(p)
 	if target == "" {
-		return "", false
+		return ""
 	}
 	if p.firstRun || p.devBuild || p.configDir == "" {
 		if err := os.MkdirAll(target, 0o755); err != nil {
-			return "", false
+			return ""
 		}
-		return target, false
+		return target
 	}
 	var deadline time.Time
 	if p.migrateBudget > 0 {
 		deadline = webviewNowFn().Add(p.migrateBudget)
 	}
-	activePath, allowCleanup := "", false
+	activePath := ""
 	locked := withWebviewMigrationLock(p.migrateLockName, deadline, func() {
 		if err := os.MkdirAll(target, 0o755); err != nil {
 			return
 		}
-		activePath, allowCleanup = migrateLegacyWebviewProfile(p.configDir, target, p.exeName, deadline)
+		activePath = migrateLegacyWebviewProfile(p.configDir, target, p.exeName, deadline)
 	})
 	if !locked {
-		return fallbackUnmigratedWebviewPath(target), false
+		return fallbackUnmigratedWebviewPath(target)
 	}
-	return activePath, allowCleanup
+	return activePath
 }
 
 // fallbackUnmigratedWebviewPath avoids creating a blank target\EBWebView (which
-// would cause the next startup to delete unmigrated Roaming profiles) and also
-// avoids returning "" (which would create a newer Roaming\<exe>\EBWebView that
-// shadows older legacy profiles) when migration cannot acquire its mutex in time.
+// would block future legacy migration) and also avoids returning "" (which
+// would create a newer Roaming\<exe>\EBWebView that shadows older legacy
+// profiles) when migration cannot acquire its mutex in time.
 func fallbackUnmigratedWebviewPath(target string) string {
-	if _, err := os.Lstat(filepath.Join(target, webviewProfileDirName)); err == nil {
+	dstProfile := filepath.Join(target, webviewProfileDirName)
+	if fi, err := os.Lstat(dstProfile); err == nil && !isEmptyRealDir(dstProfile, fi) {
 		return target
 	}
 	return filepath.Join(filepath.Dir(target), webviewFallbackDirName)
@@ -162,35 +163,6 @@ func resolveWebviewUserDataPath(p webviewPaths) string {
 		return filepath.Join(configDir, "reims-go", leaf)
 	}
 	return ""
-}
-
-func cleanupLegacyWebviewData(firstRun bool, activeDataPath string) {
-	if firstRun || isDevWebviewBuild() || strings.TrimSpace(activeDataPath) == "" {
-		return
-	}
-	p := currentWebviewPaths(false, false)
-	if p.configDir == "" {
-		return
-	}
-	cleanupLegacyWebviewDataDirs(p.configDir, activeDataPath, p.exeName)
-}
-
-func cleanupLegacyWebviewDataDirs(roamingDir, activeDataPath, exeName string) {
-	entries, err := os.ReadDir(roamingDir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !isLegacyWebviewDirName(name, exeName) {
-			continue
-		}
-		dir := filepath.Join(roamingDir, name)
-		if samePath(dir, activeDataPath) || !isRealDir(dir) || !isWebviewOnlyDir(dir) {
-			continue
-		}
-		_ = os.RemoveAll(dir)
-	}
 }
 
 func withWebviewMigrationLock(mutexName string, deadline time.Time, fn func()) bool {
@@ -235,32 +207,30 @@ func withWebviewMigrationLock(mutexName string, deadline time.Time, fn func()) b
 	return true
 }
 
-func migrateLegacyWebviewProfile(roamingDir, targetDir, exeName string, deadline time.Time) (string, bool) {
+func migrateLegacyWebviewProfile(roamingDir, targetDir, exeName string, deadline time.Time) string {
 	dstProfile := filepath.Join(targetDir, webviewProfileDirName)
-	if _, err := os.Lstat(dstProfile); err == nil {
-		return targetDir, true
+	if fi, err := os.Lstat(dstProfile); err == nil {
+		if !isEmptyRealDir(dstProfile, fi) {
+			return targetDir
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return targetDir, false
+		return targetDir
 	}
 	cleanupStaleMigrationDirs(targetDir)
 
 	candDir, srcProfile := findNewestLegacyWebviewProfile(roamingDir, targetDir, exeName)
 	if srcProfile == "" {
-		return targetDir, true
+		return targetDir
 	}
-	if err := renameWithSharingRetry(srcProfile, dstProfile, deadline); err == nil {
-		// Remove the legacy wrapper directory only if moving EBWebView left it empty.
-		_ = os.Remove(candDir)
-		return targetDir, true
-	} else if errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) {
-		if copyErr := copyWebviewProfileAtomically(srcProfile, dstProfile, targetDir, deadline); copyErr == nil {
-			return targetDir, true
-		}
+	// Always copy atomically and preserve the legacy profile in AppData\Roaming
+	// so rolling back to an older client never loses its original data.
+	if err := copyWebviewProfileAtomically(srcProfile, dstProfile, targetDir, deadline); err == nil {
+		return targetDir
 	}
-	if _, statErr := os.Lstat(dstProfile); statErr == nil {
-		return targetDir, false
+	if fi, statErr := os.Lstat(dstProfile); statErr == nil && !isEmptyRealDir(dstProfile, fi) {
+		return targetDir
 	}
-	return candDir, false
+	return candDir
 }
 
 func cleanupStaleMigrationDirs(targetDir string) {
@@ -337,15 +307,12 @@ func isLegacyWebviewDirName(name, exeName string) bool {
 	return exeName != "" && strings.EqualFold(name, exeName)
 }
 
-func isWebviewOnlyDir(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 1 {
+func isEmptyRealDir(path string, fi os.FileInfo) bool {
+	if fi == nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 || isReparsePoint(fi) {
 		return false
 	}
-	if !strings.EqualFold(entries[0].Name(), webviewProfileDirName) {
-		return false
-	}
-	return isRealDir(filepath.Join(dir, entries[0].Name()))
+	entries, err := os.ReadDir(path)
+	return err == nil && len(entries) == 0
 }
 
 func findRealChildDir(parent, wantName string) string {
@@ -454,6 +421,9 @@ func copyWebviewProfileAtomically(src, dst, targetDir string, deadline time.Time
 	}()
 	if err := copyDirTree(src, staging, deadline); err != nil {
 		return err
+	}
+	if fi, err := os.Lstat(dst); err == nil && isEmptyRealDir(dst, fi) {
+		_ = os.Remove(dst)
 	}
 	if err := renameWithSharingRetry(staging, dst, deadline); err != nil {
 		return err

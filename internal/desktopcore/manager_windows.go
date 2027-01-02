@@ -24,30 +24,20 @@ import (
 
 const closeTimeout = 2 * time.Second
 
-// WebviewHooks prepares the Windows WebView2 user data directory once Core
-// owns the instance and cleans up legacy directories after the first view
-// confirms healthy startup.
-type WebviewHooks struct {
-	Prepare func() (path string, allowCleanup bool)
-	Cleanup func(activePath string)
-}
-
 type manager struct {
-	ctx     context.Context
-	quit    context.CancelFunc
-	app     *app.App
-	hooks   app.Lifecycle
-	webview WebviewHooks
-	bridge  corehost.Bridge
-	session atomic.Pointer[uihost.Session]
+	ctx            context.Context
+	quit           context.CancelFunc
+	app            *app.App
+	hooks          app.Lifecycle
+	prepareWebview func() string
+	bridge         corehost.Bridge
+	session        atomic.Pointer[uihost.Session]
 
 	// Only launchers take this lock. Neither RPCs nor the reaper need it.
 	mu              sync.Mutex
 	current         *generation
 	webviewPrepared bool
 	webviewPath     string
-	allowCleanup    bool
-	cleanupOnce     sync.Once
 }
 
 type generation struct {
@@ -61,9 +51,9 @@ type generation struct {
 	done     chan struct{}
 }
 
-func newManager(parent context.Context, a *app.App, h app.Lifecycle, webview WebviewHooks) *manager {
+func newManager(parent context.Context, a *app.App, h app.Lifecycle, prepareWebview func() string) *manager {
 	ctx, quit := context.WithCancel(parent)
-	m := &manager{ctx: ctx, quit: quit, app: a, hooks: h, webview: webview}
+	m := &manager{ctx: ctx, quit: quit, app: a, hooks: h, prepareWebview: prepareWebview}
 	h.Core.Quit = quit
 	h.Core.OnSuspend, h.Core.OnResume = h.OnSuspend, h.OnResume
 	h.Core.AcquireVMMutation = config.AcquireVMMutation
@@ -105,8 +95,8 @@ func (m *manager) EnsureUI() error {
 	if err := m.ctx.Err(); err != nil {
 		return err
 	}
-	if !m.webviewPrepared && m.webview.Prepare != nil {
-		m.webviewPath, m.allowCleanup = m.webview.Prepare()
+	if !m.webviewPrepared && m.prepareWebview != nil {
+		m.webviewPath = m.prepareWebview()
 		m.webviewPrepared = true
 	}
 	if err := m.ctx.Err(); err != nil {
@@ -148,17 +138,6 @@ func (m *manager) launch() (*generation, error) {
 	m.bridge.OnAttached = func() {
 		m.session.Store(g.session)
 		close(g.attached)
-	}
-	if m.allowCleanup && m.webview.Cleanup != nil {
-		activePath := m.webviewPath
-		cleanup := m.webview.Cleanup
-		m.bridge.OnReady = func() {
-			m.cleanupOnce.Do(func() {
-				go cleanup(activePath)
-			})
-		}
-	} else {
-		m.bridge.OnReady = nil
 	}
 	m.bridge.OnClosing = func(decision string) {
 		if decision == protocol.QuitCore {

@@ -41,13 +41,7 @@ func desktopRole(args []string) (bool, error) {
 }
 
 func runDesktop(launch appwindow.WindowArgs, firstRun bool, releaseStartup func()) error {
-	webview := desktopcore.WebviewHooks{
-		Prepare: func() (string, bool) {
-			return prepareWebviewUserData(firstRun, launch.TakeoverRelaunch)
-		},
-		Cleanup: func(activePath string) {
-			cleanupLegacyWebviewData(firstRun, activePath)
-		},
-	}
-	return desktopcore.Run(cli.InstanceID, trayIconPNG, launch, firstRun, releaseStartup, webview)
+	return desktopcore.Run(cli.InstanceID, trayIconPNG, launch, firstRun, releaseStartup, func() string {
+		return prepareWebviewUserData(firstRun, launch.TakeoverRelaunch)
+	})
 }

@@ -42,8 +42,6 @@ type Bridge struct {
 	AttachUI func(uihost.UIHost)
 	// OnAttached signals that both the App session and remote calls are ready.
 	OnAttached func()
-	// OnReady signals that the attached view completed a renderer ready handshake.
-	OnReady func()
 	// Set before Listen. A process owner can bound graceful shutdown even
 	// if the renderer stops responding after the close decision.
 	OnClosing  func(string)
@@ -113,13 +111,7 @@ func (b *Bridge) listen(token coreipc.Token, expected coreipc.Peer, a bindings, 
 			if json.Unmarshal(raw, &page) != nil || page == 0 {
 				return nil, coreipc.ErrProtocol
 			}
-			if err := b.pageChanged(v, page, method == protocol.Ready); err != nil {
-				return nil, err
-			}
-			if method == protocol.Ready && b.OnReady != nil {
-				b.OnReady()
-			}
-			return nil, nil
+			return nil, b.pageChanged(v, page, method == protocol.Ready)
 		case "RequestClose":
 			if v.onClosing != nil {
 				if err := decode(raw); err != nil {
